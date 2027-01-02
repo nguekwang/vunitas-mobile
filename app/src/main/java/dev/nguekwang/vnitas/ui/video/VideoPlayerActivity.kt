@@ -1,7 +1,18 @@
 package dev.nguekwang.vnitas.ui.video
 
-import dev.nguekwang.vnitas.ui.common.ViewerBar
-import dev.nguekwang.vnitas.ui.common.FillButton
+import dev.nguekwang.vnitas.ui.common.KeepScreenOn
+import dev.nguekwang.vnitas.ui.common.NoticeSnackbar
+import dev.nguekwang.vnitas.ui.common.ViewerChrome
+import dev.nguekwang.vnitas.ui.common.ViewerError
+import dev.nguekwang.vnitas.ui.common.ViewerLoading
+import dev.nguekwang.vnitas.ui.Actions
+import dev.nguekwang.vnitas.ui.PlayerConnection
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.navigation.compose.rememberNavController
 import androidx.compose.ui.draw.clip
 import androidx.compose.material.icons.filled.*
 import android.content.pm.ActivityInfo
@@ -11,7 +22,6 @@ import android.os.Build
 import android.os.Bundle
 import dev.nguekwang.vnitas.R
 import dev.nguekwang.vnitas.ui.common.SwipeDownToClose
-import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -66,7 +76,9 @@ import dev.nguekwang.vnitas.ui.theme.LightGray
 /**
  * Full-screen video player: the screen of the video in [VideoDock], which holds the player.
  * Survives rotation (configChanges in the manifest) without rebuffering. The controls
- * come from [AppPlayer], the same as the snaps opened from the fons tab. With another app in
+ * come from [AppPlayer], the same as the snaps opened from the fons tab; the row over the
+ * picture, the details, the file menu, waiting and failing are the photo viewer's
+ * ([ViewerChrome]). With another app in
  * front or the screen off the sound plays on ([ScreenPlayback]). Swiped down or left by going
  * back, the screen goes and the video plays on in the bar above the tabs.
  */
@@ -87,15 +99,19 @@ class VideoPlayerActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         WindowCompat.setDecorFitsSystemWindows(window, false)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         // Without a path (the bar, the notification) it opens on the video that is under way.
-        intent.getStringExtra(EXTRA_PATH)?.let { dock.open(it) }
+        intent.getStringExtra(EXTRA_PATH)?.let { dock.open(it, intent.getIntExtra(EXTRA_QUERY, 0), intent.getIntExtra(EXTRA_INDEX, -1)) }
         val player = dock.player ?: return finish()
         this.player = player
         dock.raise()
 
         setContent {
             VNITASTheme {
+                val scope = rememberCoroutineScope()
+                val snackbar = remember { SnackbarHostState() }
+                val nav = rememberNavController()
+                val actions = remember { Actions((application as App).container, PlayerConnection(this), nav, this, scope, snackbar) }
+                KeepScreenOn(true)
                 SwipeDownToClose(onSwipe = ::lower, overViews = true, enabled = !zoomed) {
                     Box(Modifier.fillMaxSize().background(Ground)) {
                         AndroidView(
@@ -104,20 +120,13 @@ class VideoPlayerActivity : ComponentActivity() {
                                 AppPlayer.view(ctx, player, onControls = { controlsVisible = it }, onFullscreen = { setFullscreen(it) }, onZoomed = { zoomed = it })
                             },
                         )
-                        if (controlsVisible) {
-                            ViewerBar(dock.title) { SpeedButton(dock.speed) { player.setPlaybackSpeed(it) } }
+                        if (dock.waiting && dock.error == null) ViewerLoading()
+                        dock.error?.let { msg -> ViewerError(Icons.Filled.Warning, "Cannot play", msg) { dock.retry() } }
+                        ViewerChrome(actions, dock.current, controlsVisible, onChanged = { dock.dropIfGone(::finish) }) {
+                            SpeedButton(dock.speed) { player.setPlaybackSpeed(it) }
                         }
-                        dock.error?.let { msg ->
-                            Column(
-                                Modifier.align(Alignment.Center).clip(MaterialTheme.shapes.extraLarge).background(Ground).padding(24.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(12.dp),
-                            ) {
-                                Icon(Icons.Filled.Warning, null, tint = LightGray)
-                                Text(msg, color = LightGray, textAlign = dev.nguekwang.vnitas.ui.common.alignFor(msg))
-                                FillButton(onClick = { dock.retry() }) { Icon(Icons.Filled.Refresh, "Retry") }
-                            }
-                        }
+                        // Only failures of the file menu show here (AGENTS.md: a success is not announced).
+                        SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).navigationBarsPadding()) { NoticeSnackbar(it) }
                     }
                 }
             }
@@ -168,5 +177,9 @@ class VideoPlayerActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_PATH = "path"
+
+        /** The list the video was opened from ([dev.nguekwang.vnitas.ui.QueryHolder]) and where it is in it; both may be left out. */
+        const val EXTRA_QUERY = "query"
+        const val EXTRA_INDEX = "index"
     }
 }

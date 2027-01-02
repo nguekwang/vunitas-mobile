@@ -14,7 +14,10 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import dev.nguekwang.vnitas.AppContainer
 import dev.nguekwang.vnitas.core.ErrorText
+import dev.nguekwang.vnitas.core.MediaKind
 import dev.nguekwang.vnitas.core.UserError
+import dev.nguekwang.vnitas.data.db.MediaFile
+import dev.nguekwang.vnitas.ui.common.Viewer
 import dev.nguekwang.vnitas.playback.MediaItems
 import dev.nguekwang.vnitas.playback.ScreenPlayback
 import dev.nguekwang.vnitas.ui.NowPlaying
@@ -54,6 +57,15 @@ class VideoDock(private val context: Context, private val c: AppContainer) {
     var speed by mutableStateOf(1.0f)
         private set
 
+    /** The videos of the list by path, and the one being watched. */
+    private var files: Map<String, MediaFile> = emptyMap()
+    var current by mutableStateOf<MediaFile?>(null)
+        private set
+
+    /** Waiting for the list or for the next part of the video. */
+    var waiting by mutableStateOf(false)
+        private set
+
     private val _now = MutableStateFlow<NowPlaying?>(null)
 
     /** What the bar shows of the video; null while there is none. */
@@ -79,6 +91,10 @@ class VideoDock(private val context: Context, private val c: AppContainer) {
             if (!isPlaying) savePosition()
         }
 
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            waiting = playbackState == Player.STATE_BUFFERING
+        }
+
         override fun onPlayerError(e: PlaybackException) {
             savePosition()
             error = ErrorText.of(e)
@@ -86,6 +102,7 @@ class VideoDock(private val context: Context, private val c: AppContainer) {
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             title = mediaItem?.mediaMetadata?.title?.toString() ?: ""
+            current = files[mediaItem?.mediaId]
             error = null
             mediaItem?.let { c.appScope.launch { c.repository.recordPlay(it.mediaId) } }
         }
@@ -101,25 +118,29 @@ class VideoDock(private val context: Context, private val c: AppContainer) {
         }
     }
 
-    /** Plays the video at [path] with the videos of its folder around it. The video already open goes on as it is. */
-    fun open(path: String) {
+    /**
+     * Plays the video at [path] with the videos around it of the list it was opened from
+     * ([queryId], [index]: [Viewer.list], the same as for a photo). The video already open goes on as it is.
+     */
+    fun open(path: String, queryId: Int = 0, index: Int = -1) {
         if (player != null && path == this.path) return
         savePosition()
         val p = player ?: AppPlayer.build(context, DefaultMediaSourceFactory(c.mediaDataSourceFactory)).also(::host)
         this.path = path
         error = null
+        waiting = true
         load?.cancel()
         load = scope.launch {
             try {
                 val file = c.repository.get(path) ?: throw UserError("File not found. Refresh the list")
-                val siblings = c.repository.siblings(file)
-                val at = siblings.indexOfFirst { it.path == path }.coerceAtLeast(0)
+                val (query, at) = Viewer.list(c, queryId, index, path, MediaKind.VIDEO)
                 val from = (at - 200).coerceAtLeast(0)
-                val window = if (siblings.isEmpty()) listOf(file) else siblings.subList(from, (from + 400).coerceAtMost(siblings.size))
+                val window = c.repository.list(query.copy(limit = from + 400)).drop(from).take(400)
+                    .takeIf { list -> list.any { it.path == path } } ?: listOf(file)
+                files = window.associateBy { it.path }
                 val items = window.map { MediaItems.playable(c, it, withSubtitles = true) }
-                val index = window.indexOfFirst { it.path == path }.coerceAtLeast(0)
                 val pos = c.repository.position(path)
-                p.setMediaItems(items, index, pos)
+                p.setMediaItems(items, window.indexOfFirst { it.path == path }, pos)
                 speed = c.settings.current().videoSpeed
                 p.setPlaybackSpeed(speed)
                 p.prepare()
@@ -127,6 +148,7 @@ class VideoDock(private val context: Context, private val c: AppContainer) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                waiting = false
                 error = ErrorText.of(e)
             }
         }
@@ -149,6 +171,18 @@ class VideoDock(private val context: Context, private val c: AppContainer) {
         error = null
         p.prepare()
         p.play()
+    }
+
+    /** After the file menu: a video that was renamed, moved or deleted leaves the list and the next one plays; the last one ends ([onEmpty]). */
+    fun dropIfGone(onEmpty: () -> Unit) {
+        val p = player ?: return
+        val id = p.currentMediaItem?.mediaId ?: return
+        scope.launch {
+            if (c.repository.get(id) != null || player !== p || p.currentMediaItem?.mediaId != id) return@launch
+            if (p.mediaItemCount > 1) return@launch p.removeMediaItem(p.currentMediaItemIndex)
+            close()
+            onEmpty()
+        }
     }
 
     /** The screen went away with the video left on: it plays on in the bar. A video that never loaded ends. */
@@ -182,6 +216,9 @@ class VideoDock(private val context: Context, private val c: AppContainer) {
         player = null
         path = null
         title = ""
+        files = emptyMap()
+        current = null
+        waiting = false
         error = null
         _now.value = null
         _docked.value = false
